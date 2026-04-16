@@ -2,17 +2,16 @@
 layout: false
 ---
 
-
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>3D遥控器展示 - 灰色背景无阴影版</title>
+    <title>3D-Model-Show</title>
     <style>
         body { 
             margin: 0; 
             overflow: hidden; 
-            background-color: #888888; /* 改为灰色背景 */
+            background-color: #888888; 
             font-family: sans-serif; 
         }
         canvas { display: block; }
@@ -71,12 +70,46 @@ layout: false
             color: #333;
             border: 1px solid #ddd;
         }
+
+        /* 调试面板 */
+        #debugPanel {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(255, 255, 255, 0.9);
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.2);
+            z-index: 10;
+            color: #333;
+            font-size: 14px;
+            border: 1px solid #ddd;
+        }
+        #debugPanel label {
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            font-weight: bold;
+            user-select: none;
+        }
+        #debugPanel input[type="checkbox"] {
+            margin-right: 8px;
+            width: 16px;
+            height: 16px;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
 
     <div id="loading">正在加载模型零件...</div>
     <div class="status-info" id="statusInfo">背景: 灰色 | 阴影: 关闭</div>
+
+    <div id="debugPanel">
+        <label><input type="checkbox" id="editModeToggle"> 开启位置编辑(调试)</label>
+        <button class="btn" id="saveFileBtn" style="display: none; padding: 6px 12px; font-size: 14px; margin-top: 15px; background-color: #28a745; width: 100%;">保存位置到文件</button>
+        <div id="saveTip" style="display: none; margin-top: 8px; font-size: 12px; color: #666; max-width: 140px;">* 点击零件显示箭头，拖拽箭头调整位置</div>
+    </div>
 
     <div id="controls">
         <button class="btn" id="explodeBtn">查看爆炸图</button>
@@ -93,58 +126,162 @@ layout: false
 
     <script type="module">
         import * as THREE from 'three';
-        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { TransformControls } from 'three/addons/controls/TransformControls.js';
 
-        // --- 1. 基础场景设置 ---
+        let savedPositions = null;
+        try {
+            const posRes = await fetch('./models/exploded_positions.json?t=' + new Date().getTime());
+            if (posRes.ok) {
+                savedPositions = await posRes.json();
+                console.log('✅ 已成功加载本地保存的爆炸位置数据。');
+            }
+        } catch(e) {
+            console.log('ℹ️ 未找到保存的位置数据，将使用默认自动计算逻辑。');
+        }
+
         const scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x888888); // 灰色背景 (#888888)
+        scene.background = new THREE.Color(0x888888);
 
         const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
         
-        // 创建渲染器，明确禁用阴影
-        const renderer = new THREE.WebGLRenderer({ 
-            antialias: true,
-            alpha: true
-        });
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(window.devicePixelRatio);
-        
-        // 禁用阴影渲染
         renderer.shadowMap.enabled = false;
-        
         document.body.appendChild(renderer.domElement);
 
-        const controls = new OrbitControls(camera, renderer.domElement);
-        controls.enableDamping = true;
-        controls.dampingFactor = 0.05;
+        const controls = new TrackballControls(camera, renderer.domElement);
+        controls.rotateSpeed = 4.0; 
+        
+        // 【修改点1】：将 zoomSpeed 设置为负数，即可完美反转鼠标滚轮的缩放方向
+        // 现在：向下滚动放大，向上滚动缩小
+        controls.zoomSpeed = -1.2;   
+        
+        controls.panSpeed = 0.8;    
 
-        // 灯光 - 禁用所有阴影
-        const ambientLight = new THREE.AmbientLight(0xffffff, 1.0); // 增加环境光亮度
-        ambientLight.castShadow = false;
+        const ambientLight = new THREE.AmbientLight(0xffffff, 1.0);
         scene.add(ambientLight);
         
         const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
         dirLight.position.set(5, 10, 7);
-        dirLight.castShadow = false; // 禁用方向光阴影
         scene.add(dirLight);
         
-        // 添加一个补充光源，使模型更清晰
         const fillLight = new THREE.DirectionalLight(0xffffff, 0.5);
         fillLight.position.set(-5, 5, -5);
-        fillLight.castShadow = false;
         scene.add(fillLight);
 
-        // --- 2. 核心变量 ---
         let model;
-        const modelParts = []; // 存储所有识别到的零件数据
+        const modelParts = []; 
         let isExploded = false;
-        const animationSpeed = 0.1; // 动画平滑度 (0-1)
+        const animationSpeed = 0.1; 
         
-        // 【重要】指向你刚导出的模型文件名
-        const modelPath = './models/remote.glb'; 
+        let transformControl;
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let isEditMode = false; 
+        
+        const modelPath = './models/mouse.glb';  
 
-        // --- 3. 加载模型与分析结构 ---
+        transformControl = new TransformControls(camera, renderer.domElement);
+        transformControl.addEventListener('dragging-changed', function (event) {
+            controls.enabled = !event.value;
+        });
+        transformControl.addEventListener('change', function () {
+            if (transformControl.object) {
+                const part = modelParts.find(p => p.mesh === transformControl.object);
+                if (part) {
+                    part.targetPos.copy(transformControl.object.position);
+                }
+            }
+        });
+        scene.add(transformControl);
+
+        // ==========================================
+        // =修复版：Shift 或 Ctrl + 鼠标中键 拖动模型 (平移视角)=
+        // ==========================================
+        let isCustomPanning = false;
+        let panPreviousMouse = { x: 0, y: 0 };
+
+        // 1. 拦截 pointerdown (必须在捕获阶段，且阻止传递)
+        renderer.domElement.addEventListener('pointerdown', (event) => {
+            // 【修改点2】：兼容 Ctrl 键 (event.ctrlKey)
+            if ((event.shiftKey || event.ctrlKey) && event.button === 1) {
+                isCustomPanning = true;
+                panPreviousMouse = { x: event.clientX, y: event.clientY };
+                
+                // 阻止事件继续传给 TrackballControls，防卡死 bug
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+        }, { capture: true });
+
+        // 2. 拦截 pointermove
+        window.addEventListener('pointermove', (event) => {
+            if (isCustomPanning) {
+                const deltaX = event.clientX - panPreviousMouse.x;
+                const deltaY = event.clientY - panPreviousMouse.y;
+
+                const distance = camera.position.distanceTo(controls.target);
+                const vFov = camera.fov * Math.PI / 180;
+                const height = 2 * Math.tan(vFov / 2) * distance;
+                const width = height * camera.aspect;
+
+                const panX = (deltaX / window.innerWidth) * width;
+                const panY = (deltaY / window.innerHeight) * height;
+
+                const cameraRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+                const cameraUp = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+
+                const panVector = new THREE.Vector3();
+                panVector.add(cameraRight.multiplyScalar(-panX)); 
+                panVector.add(cameraUp.multiplyScalar(panY)); 
+
+                camera.position.add(panVector);
+                controls.target.add(panVector);
+
+                panPreviousMouse = { x: event.clientX, y: event.clientY };
+                
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+        }, { capture: true });
+
+        // 3. 拦截 pointerup
+        window.addEventListener('pointerup', (event) => {
+            if (event.button === 1 && isCustomPanning) {
+                isCustomPanning = false;
+                
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+        }, { capture: true });
+        // ==========================================
+
+
+        // --- 射线检测：点击选中零件 ---
+        renderer.domElement.addEventListener('pointerdown', (event) => {
+            if (!isEditMode || !isExploded) return;
+            
+            if (transformControl.axis !== null) return;
+
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+
+            const meshes = modelParts.map(part => part.mesh);
+            const intersects = raycaster.intersectObjects(meshes, false);
+
+            if (intersects.length > 0) {
+                transformControl.attach(intersects[0].object);
+            } else {
+                transformControl.detach();
+            }
+        });
+
+
         const loader = new GLTFLoader();
         loader.load(modelPath, (gltf) => {
             document.getElementById('loading').style.display = 'none';
@@ -152,94 +289,133 @@ layout: false
             
             model = gltf.scene;
             scene.add(model);
-
-            // 强制计算世界矩阵，确保获取准确位置
             model.updateMatrixWorld(true);
             
-            // 遍历模型，确保所有子对象不产生阴影
             model.traverse((child) => {
                 if (child.isMesh) {
-                    child.castShadow = false; // 禁用模型投射阴影
-                    child.receiveShadow = false; // 禁用模型接收阴影
-                    
-                    // 如果材质是标准材质，可以调整一些属性以获得更平坦的外观
-                    if (child.material.isMaterial) {
-                        // 调整材质以在无阴影环境下看起来更好
-                        if (child.material.type === 'MeshStandardMaterial') {
-                            child.material.roughness = 0.5;
-                            child.material.metalness = 0.2;
-                        }
+                    child.castShadow = false; 
+                    child.receiveShadow = false; 
+                    if (child.material.isMaterial && child.material.type === 'MeshStandardMaterial') {
+                        child.material.roughness = 0.5;
+                        child.material.metalness = 0.2;
                     }
                 }
             });
 
-            // 计算整体包围盒和中心点
             const box = new THREE.Box3().setFromObject(model);
             const center = box.getCenter(new THREE.Vector3());
             const size = box.getSize(new THREE.Vector3());
             const maxDim = Math.max(size.x, size.y, size.z);
 
-            // 自动调整相机位置
             camera.position.set(center.x + maxDim, center.y + maxDim, center.z + maxDim * 1.5);
             controls.target.copy(center);
 
-            // 递归遍历模型，提取每一个子零件 (Mesh)
+            let partIndex = 0; 
             model.traverse((child) => {
                 if (child.isMesh) {
-                    // 记录原始本地位置
                     const originalPos = child.position.clone();
+                    let targetPos = new THREE.Vector3();
 
-                    // 计算该零件在当前坐标系下的世界中心
-                    const childBox = new THREE.Box3().setFromObject(child);
-                    const childCenter = childBox.getCenter(new THREE.Vector3());
+                    const savedPart = savedPositions ? savedPositions.find(p => p.index === partIndex) : null;
 
-                    // 计算爆炸方向：从整体中心指向零件中心
-                    const explodeDir = new THREE.Vector3().subVectors(childCenter, center).normalize();
-                    
-                    // 如果零件就在中心（如主壳体），给它一个微弱的默认位移防止重叠
-                    if (explodeDir.length() === 0) explodeDir.set(0, 1, 0);
-
-                    // 计算目标位置：沿方向移动 0.8 倍最大尺寸
-                    const targetPos = originalPos.clone().add(explodeDir.multiplyScalar(maxDim * 0.8));
+                    if (savedPart && savedPart.targetPos) {
+                        targetPos.set(savedPart.targetPos.x, savedPart.targetPos.y, savedPart.targetPos.z);
+                    } else {
+                        const childBox = new THREE.Box3().setFromObject(child);
+                        const childCenter = childBox.getCenter(new THREE.Vector3());
+                        const offset = new THREE.Vector3().subVectors(childCenter, center);
+                        const scaleX = size.x > 0 ? 1 / size.x : 1;
+                        const scaleY = size.y > 0 ? 1 / size.y : 1;
+                        const scaleZ = size.z > 0 ? 1 / size.z : 1;
+                        offset.x *= scaleX;
+                        offset.y *= scaleY;
+                        offset.z *= scaleZ;
+                        const explodeDir = offset.normalize();
+                        if (explodeDir.length() === 0) explodeDir.set(0, 1, 0); 
+                        targetPos = originalPos.clone().add(explodeDir.multiplyScalar(maxDim * 2.0));
+                    }
 
                     modelParts.push({
+                        index: partIndex,
                         mesh: child,
                         originalPos: originalPos,
                         targetPos: targetPos
                     });
+                    
+                    partIndex++;
                 }
             });
 
-            console.log("识别到独立零件数量:", modelParts.length);
-            console.log("阴影已关闭，背景已设为灰色，模型颜色为CAD原始颜色");
-            
         }, undefined, (error) => {
             console.error("加载失败:", error);
             document.getElementById('loading').innerText = "模型加载失败，请检查文件名！";
         });
 
-        // --- 4. 爆炸切换逻辑 ---
+        const editModeToggle = document.getElementById('editModeToggle');
+        const saveFileBtn = document.getElementById('saveFileBtn');
+        const saveTip = document.getElementById('saveTip');
         const explodeBtn = document.getElementById('explodeBtn');
+
+        editModeToggle.addEventListener('change', (e) => {
+            isEditMode = e.target.checked;
+            saveFileBtn.style.display = isEditMode ? 'block' : 'none';
+            saveTip.style.display = isEditMode ? 'block' : 'none';
+            
+            if (!isEditMode) {
+                transformControl.detach();
+            }
+        });
+
         explodeBtn.addEventListener('click', () => {
             isExploded = !isExploded;
             explodeBtn.innerText = isExploded ? "恢复合并状态" : "查看爆炸图";
             
-            // 更新状态提示
-            const statusText = isExploded ? 
-                "爆炸视图 | 背景: 灰色 | 阴影: 关闭" : 
-                "正常视图 | 背景: 灰色 | 阴影: 关闭";
-            document.getElementById('statusInfo').textContent = statusText;
+            if (!isExploded) {
+                transformControl.detach();
+            }
         });
 
-        // --- 5. 动画循环 ---
+        saveFileBtn.addEventListener('click', () => {
+            if (modelParts.length === 0) {
+                alert("模型还未加载完毕！");
+                return;
+            }
+            
+            const exportedData = modelParts.map((part) => {
+                return {
+                    index: part.index,
+                    name: part.mesh.name || `Unnamed_Part_${part.index}`,
+                    targetPos: {
+                        x: Number(part.targetPos.x.toFixed(4)),
+                        y: Number(part.targetPos.y.toFixed(4)),
+                        z: Number(part.targetPos.z.toFixed(4))
+                    }
+                };
+            });
+            
+            const jsonString = JSON.stringify(exportedData, null, 2);
+            const blob = new Blob([jsonString], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'exploded_positions.json'; 
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            
+            alert("文件已触发下载！\n\n请将下载好的 【exploded_positions.json】 文件放入项目的 【models】 文件夹中。\n下次刷新页面时，系统会自动应用你的位置！");
+        });
+
         function animate() {
             requestAnimationFrame(animate);
             
-            // 零件位移动画
             modelParts.forEach(part => {
-                const target = isExploded ? part.targetPos : part.originalPos;
-                // 使用 Lerp 实现平滑补间动画
-                part.mesh.position.lerp(target, animationSpeed);
+                if (transformControl.object !== part.mesh) {
+                    const target = isExploded ? part.targetPos : part.originalPos;
+                    part.mesh.position.lerp(target, animationSpeed);
+                }
             });
 
             controls.update();
@@ -247,7 +423,6 @@ layout: false
         }
         animate();
 
-        // 窗口自适应
         window.addEventListener('resize', () => {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
